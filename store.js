@@ -3,10 +3,13 @@
 // Bills, the upload queue and set-aside messages live under ONE key, so a bill and its
 // queue entry are written together or not at all. Nothing is cached in memory: every
 // call reads storage, so a failed write leaves the store's answers unchanged.
+//
+// How many times the sheet refused each queued message is kept under its own key
+// (cb.uploads), so queue entries stay exactly as the sheet has always received them.
 
 import { newTickets } from './tickets.js';
 
-const KEYS = { settings: 'cb.settings', menu: 'cb.menu', sync: 'cb.sync', data: 'cb.data', sheetToday: 'cb.sheetToday', dashboard: 'cb.dashboard' };
+const KEYS = { settings: 'cb.settings', menu: 'cb.menu', sync: 'cb.sync', data: 'cb.data', sheetToday: 'cb.sheetToday', dashboard: 'cb.dashboard', uploads: 'cb.uploads' };
 const KEEP_DASHBOARD_DAYS = 14;
 // Until its sheet names another café, a phone is a Bhukum counter: tables G1-G9 and F1-F4,
 // with kitchen tickets for Fresco and Pancham.
@@ -14,8 +17,9 @@ export const BHUKUM = { name: 'Bhukum', tables: [['Ground floor', 'G', 9], ['Fir
 const DEFAULT_SETTINGS = {
   outlet: BHUKUM.name, scriptUrl: '', passcode: '', tables: BHUKUM.tables, tickets: BHUKUM.tickets,
 };
-const DEFAULT_SYNC = { lastError: null, lastSuccessAt: null };
+const DEFAULT_SYNC = { lastError: null, lastSuccessAt: null, lastErrorAt: null, lastErrorDetail: null };
 const KEEP_DAYS = 7;
+const CLOSED_KEEP_MS = KEEP_DAYS * 24 * 60 * 60 * 1000;
 
 const pad = (n) => String(n).padStart(2, '0');
 
@@ -27,18 +31,27 @@ function daysBefore(date, days) {
 
 const billIdOf = (message) => (message.action === 'addBill' ? message.bill.id : message.billId);
 
-// Two queue entries are the same message when they do the same thing to the same bill.
-// Table messages carry their own id (mid), because one table is updated many times.
-const sameMessage = (a, b) => {
-  if (!a || !b || a.action !== b.action) return false;
-  if (a.mid || b.mid) return a.mid === b.mid;
-  return billIdOf(a) === billIdOf(b);
-};
+// What makes two queue entries the same message. Newer entries carry an id (mid). Bill
+// entries are one per bill. Older table entries have no id, so the whole entry is compared:
+// two different tables never look the same.
+export function messageKey(m) {
+  if (m.mid) return `mid:${m.mid}`;
+  if (m.action === 'addBill') return `bill:${m.bill?.id}`;
+  if (m.action === 'cancelBill') return `cancel:${m.billId}`;
+  return `json:${JSON.stringify(m)}`;
+}
+const sameMessage = (a, b) => Boolean(a && b) && messageKey(a) === messageKey(b);
+
+const isBillMessage = (m) => m.action === 'addBill' || m.action === 'cancelBill';
 
 let messageCount = 0;
 const newMid = () => `m-${Date.now()}-${(messageCount += 1)}-${Math.random().toString(36).slice(2, 7)}`;
 const tableMessage = (order) => ({ action: 'putOpen', mid: newMid(), order: { ...order } });
-const closeMessage = (orderId) => ({ action: 'closeOpen', mid: newMid(), orderId });
+// billId is set when a table is closed by paying its bill: the sheet must not see the table
+// closed before the bill is on it.
+const closeMessage = (orderId, billId) => (billId
+  ? { action: 'closeOpen', mid: newMid(), orderId, billId }
+  : { action: 'closeOpen', mid: newMid(), orderId });
 const ticketMessages = (tickets) => tickets.map((ticket) => ({ action: 'addTicket', mid: newMid(), ticket }));
 const orderLabel = (o) => (o.table ? `Table ${o.table}` : `Order ${o.tag}`);
 
@@ -63,10 +76,41 @@ export function createStore(storage) {
 
   // `open` holds orders kept for people who pay after eating. They are not bills yet.
   // `kitchen` is a separate queue for kitchen tickets, sent before anything else so the
-  // kitchens hear about an order as fast as possible.
+  // kitchens hear about an order as fast as possible. `closed` remembers tables this phone
+  // closed, so a sheet copy that still shows them open cannot bring them back.
+  // `tableVersion` goes up on every change to open tables, so a sheet read that started
+  // before a change can be thrown away.
   const ticketsOn = () => read(KEYS.settings, {}).tickets !== false;
-  const readData = () => ({ bills: [], queue: [], rejected: [], open: [], kitchen: [], ...read(KEYS.data, {}) });
-  const writeData = (data) => write(KEYS.data, data);
+  const readData = () => ({ bills: [], queue: [], rejected: [], open: [], kitchen: [], closed: [], tableVersion: 0, ...read(KEYS.data, {}) });
+  // If the phone is full, the dashboard cache (fetched again whenever there is signal) makes
+  // room. Still full after that: the error goes up, and the staff see "not saved".
+  const writeData = (data) => {
+    try {
+      write(KEYS.data, data);
+    } catch {
+      storage.removeItem(KEYS.dashboard);
+      write(KEYS.data, data);
+    }
+  };
+  const touchTables = (data) => { data.tableVersion += 1; };
+  const closeLocally = (data, id) => { data.closed.push({ id, at: Date.now() }); };
+  // Forgets the try count of a message that has gone. Best effort: a stale count is harmless.
+  const forget = (sent) => {
+    try {
+      const uploads = read(KEYS.uploads, {});
+      const key = messageKey(sent);
+      if (!(key in uploads)) return;
+      delete uploads[key];
+      write(KEYS.uploads, uploads);
+    } catch {
+      // nothing to forget, or storage refused: the count is only used for ordering
+    }
+  };
+  // Removes the one message that matches `sent`, wherever it sits, and returns it.
+  const takeOut = (list, sent) => {
+    const i = list.findIndex((m) => sameMessage(m, sent));
+    return i < 0 ? null : list.splice(i, 1)[0];
+  };
 
   return {
     getSettings: () => ({ ...DEFAULT_SETTINGS, ...read(KEYS.settings, {}) }),
@@ -86,8 +130,8 @@ export function createStore(storage) {
       }
       const data = readData();
       if (data.queue.length + data.kitchen.length > 0) return 'unsent';
-      writeData({ ...data, bills: [], open: [] });
-      [KEYS.menu, KEYS.sheetToday, KEYS.dashboard, KEYS.sync].forEach((key) => storage.removeItem(key));
+      writeData({ ...data, bills: [], open: [], closed: [] });
+      [KEYS.menu, KEYS.sheetToday, KEYS.dashboard, KEYS.sync, KEYS.uploads].forEach((key) => storage.removeItem(key));
       write(KEYS.settings, { ...code });
       return 'ok';
     },
@@ -136,14 +180,23 @@ export function createStore(storage) {
     },
 
     // Pass openId when the bill settles an open order: the order is closed in the same
-    // write, so it can never be left open after it has been paid.
-    recordBill(bill, openId) {
+    // write, so it can never be left open after it has been paid. If that order is no
+    // longer open here (paid or closed on another phone), nothing is saved and 'order_gone'
+    // is thrown, so the staff can be asked first: billing it again may bill the table twice.
+    // `goneOrder` is their "bill it anyway": the order as it was when it was opened, so the
+    // kitchens are not sent again what they already have.
+    recordBill(bill, openId, { goneOrder = null } = {}) {
       const data = readData();
-      const order = openId ? data.open.find((o) => o.id === openId) : null;
-      if (openId) data.open = data.open.filter((o) => o.id !== openId);
+      const order = openId ? (data.open.find((o) => o.id === openId) ?? goneOrder) : null;
+      if (openId && !order) throw new Error('order_gone');
       data.bills.push(bill);
       data.queue.push({ action: 'addBill', bill });
-      if (openId) data.queue.push(closeMessage(openId));
+      if (openId) {
+        data.open = data.open.filter((o) => o.id !== openId);
+        data.queue.push(closeMessage(openId, bill.id));
+        closeLocally(data, openId);
+        touchTables(data);
+      }
       // Whatever the kitchens have not had yet: everything for a counter bill, only the
       // last additions for a table.
       const label = order ? orderLabel(order) : `Bill #${bill.billNo}`;
@@ -173,8 +226,11 @@ export function createStore(storage) {
     // Keeps an order open. A new order gets the next number (1, 2, 3 ... restarting once
     // nothing is open); an order that is already open is updated in place.
     // With a table, a new order for a table that already has one is added to it.
-    holdOrder({ id, lines, table = null }, time) {
+    // `sent` is given when an order that has gone is opened again: what its kitchens already
+    // have, so nothing is cooked twice.
+    holdOrder({ id, lines, table = null, sent = {} }, time) {
       const data = readData();
+      touchTables(data);
       const existing = data.open.find((o) => o.id === id);
       if (existing) {
         existing.lines = lines;
@@ -191,13 +247,15 @@ export function createStore(storage) {
           if (same) same.qty += line.qty;
           else atTable.lines.push({ ...line });
         });
+        atTable.sent = { ...(atTable.sent ?? {}) };
+        Object.entries(sent).forEach(([key, qty]) => { atTable.sent[key] = (atTable.sent[key] ?? 0) + qty; });
         data.kitchen.push(...sendToKitchens(atTable, time, ticketsOn()));
         data.queue.push(tableMessage(atTable));
         writeData(data);
         return atTable.id;
       }
       const tag = Math.max(0, ...data.open.map((o) => o.tag)) + 1;
-      const order = { id: `open-${Date.now()}-${tag}`, tag, time, lines, table };
+      const order = { id: `open-${Date.now()}-${tag}-${Math.random().toString(36).slice(2, 6)}`, tag, time, lines, table, sent: { ...sent } };
       data.open.push(order);
       data.kitchen.push(...sendToKitchens(order, time, ticketsOn()));
       data.queue.push(tableMessage(order));
@@ -215,6 +273,7 @@ export function createStore(storage) {
       const order = data.open.find((o) => o.id === id);
       if (!order) throw new Error('not_found');
       if (order.table === toTable) return { id, merged: false };
+      touchTables(data);
       const was = order.table || `order ${order.tag}`;
       const kitchensTold = [...new Set(Object.entries(order.sent ?? {})
         .filter(([, qty]) => qty > 0).map(([key]) => key.split('|')[0]))];
@@ -230,6 +289,7 @@ export function createStore(storage) {
         Object.entries(order.sent ?? {}).forEach(([key, qty]) => { target.sent[key] = (target.sent[key] ?? 0) + qty; });
         data.open = data.open.filter((o) => o.id !== id);
         kept = target;
+        closeLocally(data, id);
       } else {
         order.table = toTable;
       }
@@ -248,6 +308,9 @@ export function createStore(storage) {
 
     getOpenOrders: () => readData().open,
 
+    // The counter for changes to open tables (see mergeSheetOpen).
+    tableVersion: () => readData().tableVersion,
+
     // On a kitchen screen: a ticket made is queued as ready for the sheet.
     markTicketReady(ticketId) {
       const data = readData();
@@ -257,27 +320,35 @@ export function createStore(storage) {
 
     dropOrder(id) {
       const data = readData();
+      touchTables(data);
       data.open = data.open.filter((o) => o.id !== id);
       data.queue.push(closeMessage(id));
+      closeLocally(data, id);
       writeData(data);
     },
 
-    // Takes the sheet's list of open tables (shared by every phone). Tables changed or
-    // closed on this phone but not yet uploaded keep this phone's version.
-    mergeSheetOpen(sheetOrders) {
+    // Takes the sheet's list of open tables (shared by every phone). `sinceVersion` is
+    // tableVersion() from before the sheet was asked: if a table changed here since, the
+    // answer may be out of date, so it is not used and this returns false.
+    // Tables changed or closed here but not yet uploaded (or set aside) keep this phone's
+    // version, and tables closed here stay closed whatever the sheet says.
+    mergeSheetOpen(sheetOrders, sinceVersion) {
       const data = readData();
-      const pending = new Set(data.queue.map(orderIdOf).filter(Boolean));
+      if (sinceVersion !== undefined && sinceVersion !== data.tableVersion) return false;
+      const pending = new Set([...data.queue, ...data.rejected.map((r) => r.message)].map(orderIdOf).filter(Boolean));
+      const closed = new Set(data.closed.map((c) => c.id));
       const mine = data.open.filter((o) => pending.has(o.id));
       // What the kitchens already have is never forgotten: the larger count wins, so a
       // sheet copy without it (or an older one) cannot make a table be sent again.
       const known = new Map(data.open.map((o) => [o.id, o.sent ?? {}]));
-      const fromSheet = sheetOrders.filter((o) => !pending.has(o.id)).map((o) => {
+      const fromSheet = sheetOrders.filter((o) => !pending.has(o.id) && !closed.has(o.id)).map((o) => {
         const sent = { ...(o.sent ?? {}) };
         Object.entries(known.get(o.id) ?? {}).forEach(([key, qty]) => { sent[key] = Math.max(sent[key] ?? 0, qty); });
         return { ...o, sent };
       });
       data.open = [...fromSheet, ...mine];
       writeData(data);
+      return true;
     },
 
     getBills(date) {
@@ -287,33 +358,72 @@ export function createStore(storage) {
 
     peekKitchen: () => readData().kitchen[0] ?? null,
     kitchenLength: () => readData().kitchen.length,
+    // Kitchen tickets and bill messages as they are now, plus how often the sheet has
+    // refused each one. Read once per step of an upload run.
+    outbox: () => {
+      const data = readData();
+      return { kitchen: data.kitchen, queue: data.queue, uploads: read(KEYS.uploads, {}) };
+    },
     dequeueKitchen(sent) {
       const data = readData();
-      if (!sameMessage(data.kitchen[0], sent)) return;
-      data.kitchen.shift();
+      if (!takeOut(data.kitchen, sent)) return;
       writeData(data);
+      forget(sent);
     },
 
     peekQueue: () => readData().queue[0] ?? null,
     queueLength: () => readData().queue.length,
     rejectedCount: () => readData().rejected.length,
 
-    // `sent` is the message that was just delivered. It is removed only if it is still
-    // at the head: the app can be open twice on one phone (installed app plus a browser
-    // tab), and the other copy may have removed it already. Removing "whatever is first"
-    // would then throw away a bill that was never uploaded.
+    // `sent` is the message that was just delivered. Exactly that message is removed,
+    // wherever it sits in the queue: the app can be open twice on one phone (installed app
+    // plus a browser tab), and the other copy may have removed it already. Removing
+    // "whatever is first" would then throw away a bill that was never uploaded.
     dequeue(sent) {
       const data = readData();
-      if (!sameMessage(data.queue[0], sent)) return;
-      data.queue.shift();
+      if (!takeOut(data.queue, sent)) return;
+      // A sheet read that started before this table reached the sheet does not know about it.
+      if (orderIdOf(sent)) touchTables(data);
       writeData(data);
+      forget(sent);
     },
 
-    rejectHead(sent, error) {
+    // The sheet refused this message for good. It is kept, aside, so nothing is lost.
+    rejectMessage(sent, error) {
       const data = readData();
-      if (!sameMessage(data.queue[0], sent)) return;
-      data.rejected.push({ message: data.queue.shift(), error });
+      const message = takeOut(data.queue, sent) ?? takeOut(data.kitchen, sent);
+      if (!message) return;
+      data.rejected.push({ message, error });
       writeData(data);
+      forget(sent);
+    },
+
+    // The sheet refused this message for now. Counted, and kept where it is for the next try.
+    noteRefusal(sent, error, detail = null) {
+      const uploads = read(KEYS.uploads, {});
+      const key = messageKey(sent);
+      const tries = (uploads[key]?.tries ?? 0) + 1;
+      uploads[key] = { tries, error, detail, at: new Date().toISOString() };
+      write(KEYS.uploads, uploads);
+      return tries;
+    },
+
+    // What is waiting, in the terms the counter staff see: bills (sales and cancels), table
+    // updates, kitchen tickets, how many have been refused, and the oldest bill still waiting.
+    backlog() {
+      const data = readData();
+      const uploads = read(KEYS.uploads, {});
+      const refused = [...data.queue, ...data.kitchen].filter((m) => (uploads[messageKey(m)]?.tries ?? 0) > 0).length;
+      const oldest = data.queue.find((m) => m.action === 'addBill');
+      return {
+        bills: data.queue.filter(isBillMessage).length,
+        tables: data.queue.filter((m) => m.action === 'putOpen' || m.action === 'closeOpen').length,
+        kitchen: data.kitchen.length,
+        refused,
+        rejectedBills: data.rejected.filter((r) => isBillMessage(r.message)).length,
+        rejectedOther: data.rejected.filter((r) => !isBillMessage(r.message)).length,
+        oldestBill: oldest ? { date: oldest.bill.date, time: oldest.bill.time } : null,
+      };
     },
 
     getSyncState: () => ({ ...DEFAULT_SYNC, ...read(KEYS.sync, {}) }),
@@ -324,8 +434,10 @@ export function createStore(storage) {
       const cutoff = daysBefore(today, KEEP_DAYS);
       const waiting = new Set(data.queue.map(billIdOf));
       const kept = data.bills.filter((b) => b.date >= cutoff || waiting.has(b.id));
-      if (kept.length === data.bills.length) return;
-      writeData({ ...data, bills: kept });
+      const closedSince = Date.now() - CLOSED_KEEP_MS;
+      const closed = data.closed.filter((c) => c.at >= closedSince);
+      if (kept.length === data.bills.length && closed.length === data.closed.length) return;
+      writeData({ ...data, bills: kept, closed });
     },
   };
 }

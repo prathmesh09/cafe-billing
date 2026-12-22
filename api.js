@@ -35,7 +35,15 @@ function usableOutlet(o) {
   return { name: o.name.trim(), tables: o.tables, tickets: o.tickets };
 }
 
-export function createApi({ fetch, getSettings, timeoutMs = 15000, isOnline = () => true, fb = null }) {
+// The script waits up to 20 seconds for the sheet's lock before it runs a write, then takes
+// a few seconds more. A phone that gives up sooner would send the message again while the
+// script still runs the first copy. A read can simply be asked again, so reads stay short.
+const READS = new Set(['getMenu', 'getToday', 'getOpen', 'getTickets', 'getDashboard', 'firebaseToken']);
+const READ_TIMEOUT_MS = 15000;
+const WRITE_TIMEOUT_MS = 35000;
+export const timeoutFor = (action) => (READS.has(action) ? READ_TIMEOUT_MS : WRITE_TIMEOUT_MS);
+
+export function createApi({ fetch, getSettings, timeoutMs = null, isOnline = () => true, fb = null }) {
   async function send(message) {
     if (fb) {
       try {
@@ -60,7 +68,7 @@ export function createApi({ fetch, getSettings, timeoutMs = 15000, isOnline = ()
     if (!WEB_ADDRESS.test(url)) throw new Error('bad_address');
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const timer = setTimeout(() => controller.abort(), timeoutMs ?? timeoutFor(message.action));
     let response;
     let text;
     try {

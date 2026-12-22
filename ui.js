@@ -15,11 +15,15 @@ const ERROR_TEXT = {
   offline: 'No connection. Will retry.',
   unreachable: 'Could not reach the sheet. If the phone has internet, check the script address and that access is set to Anyone.',
   bad_address: 'The script address must start with https:// and end with /exec.',
-  server_error: 'The sheet reported a problem. Check the Menu, Bills and Bill Items tabs are still there, then press Upload now.',
+  server_error: 'The sheet could not take this yet. Nothing is lost: the phone keeps it and tries again. Press Upload now to try straight away.',
   empty_menu: 'The Menu tab has no readable items, so the saved menu was kept. Check its columns: Item, Kitchen, Category, Price, Available.',
 };
 const STORAGE_FAILED = 'Could not save. Phone storage is full or blocked.';
 const BILL_NOT_SAVED = 'Bill NOT saved. Phone storage is full or blocked.';
+const ORDER_GONE = 'This table is no longer open. It may have been paid on another phone. Nothing was billed here. Check the Today screen.';
+const ASK_HOLD_GONE = 'This table is no longer open. It may have been paid on another phone.\n\nPress OK to open it again with this order. Press Cancel to check the Today screen first.';
+const ASK_ORDER_GONE = 'This table is no longer open. It may have been paid on another phone.\n\nPress OK to bill it here anyway. Press Cancel to check the Today screen first.';
+const STRIP_AFTER_MS = 10 * 60 * 1000;
 const NO_MENU = 'No menu yet. Connect to the internet, open Settings and press Refresh menu.';
 
 // Settings is not in the bar: staff rarely need it. It sits behind the gear on the Running and Today screens.
@@ -32,9 +36,64 @@ const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (c) => (
 
 const rupees = (n) => `₹${n.toLocaleString('en-IN')}`;
 
-const errorText = (code) => ERROR_TEXT[code] ?? `Something went wrong (${code})`;
+// The sheet's own words (its detail) go after ours, when it sent any.
+export const errorText = (code, detail = null) => {
+  const ours = ERROR_TEXT[code] ?? `Something went wrong (${code}).`;
+  return detail ? `${ours} The sheet says: ${detail}` : ours;
+};
 
-export const waitingText = (n) => (n === 1 ? '1 bill waiting to upload' : `${n} bills waiting to upload`);
+// "37 bills waiting to upload" and "2 table updates waiting": bills and table updates are
+// different things, and a stuck table update must not be reported as bills.
+export function waitingLine(s) {
+  const bills = s.bills > 0 ? `${s.bills} ${s.bills === 1 ? 'bill' : 'bills'}` : '';
+  const tables = s.tables > 0 ? `${s.tables} table update${s.tables === 1 ? '' : 's'}` : '';
+  if (bills && tables) return `${bills} waiting to upload · ${tables} waiting`;
+  if (bills) return `${bills} waiting to upload`;
+  if (tables) return `${tables} waiting to upload`;
+  return null;
+}
+
+const billMoment = (bill) => new Date(`${bill.date}T${bill.time}:00`);
+const minutesText = (ms) => {
+  const m = Math.max(1, Math.round(ms / 60000));
+  if (m < 60) return `${m} min`;
+  if (m < 24 * 60) return `${Math.floor(m / 60)} h ${m % 60} min`;
+  const days = Math.floor(m / (24 * 60));
+  return `${days} ${days === 1 ? 'day' : 'days'}`;
+};
+// The time alone for a bill made today, with its date for an older one.
+const sinceText = (bill, now) => {
+  const moment = billMoment(bill);
+  if (moment.toDateString() === now.toDateString()) return bill.time;
+  return `${moment.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}, ${bill.time}`;
+};
+
+// The strip on the billing screen. Null when nothing needs saying: a normal brief wait is
+// not worth a warning. Shows the count and since when once bills have waited more than ten
+// minutes, or as soon as the sheet has refused something. While a big backlog uploads it
+// counts down instead.
+export function backlogNotice(s, now, { uploading = false } = {}) {
+  const waitingMs = s.oldestBill ? now - billMoment(s.oldestBill) : 0;
+  const longWait = s.bills > 0 && waitingMs > STRIP_AFTER_MS;
+  const refused = s.refused > 0 || s.rejectedBills > 0;
+  if (uploading && s.bills >= 10) return { text: `Uploading ${s.bills} left`, button: false };
+  if (!longWait && !refused) return null;
+  const parts = [];
+  if (s.bills > 0) {
+    const since = s.oldestBill ? ` Oldest waiting since ${sinceText(s.oldestBill, now)} (${minutesText(waitingMs)}).` : '';
+    parts.push(`${s.bills} ${s.bills === 1 ? 'bill' : 'bills'} not uploaded. Keep this app open with internet.${since}`);
+  }
+  if (s.rejectedBills > 0) parts.push(`${s.rejectedBills} ${s.rejectedBills === 1 ? 'bill' : 'bills'} could not be uploaded. Tell the owner.`);
+  if (s.bills === 0 && s.rejectedBills === 0 && s.tables > 0) parts.push(`${s.tables} table update${s.tables === 1 ? '' : 's'} not uploaded yet. Keep this app open with internet.`);
+  if (parts.length === 0) parts.push('The sheet refused some uploads. They will be tried again.');
+  return { text: parts.join(' '), button: !uploading };
+}
+
+// The app's version is the name of its cache: sw.js changes it whenever an app file changes.
+export const appVersionFrom = (cacheNames) => {
+  const name = cacheNames.find((n) => n.startsWith('cafe-billing-'));
+  return name ? name.slice('cafe-billing-'.length) : 'unknown';
+};
 
 const whenText = (iso) => new Date(iso).toLocaleString('en-IN',
   { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
@@ -72,7 +131,11 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
     stockSaving: false,
   };
 
-  root.innerHTML = '<main id="view" class="view"></main><nav class="nav"></nav>';
+  root.innerHTML = '<div id="backlog" class="backlog" role="alert" hidden></div><main id="view" class="view"></main><nav class="nav"></nav>';
+  let appVersion = 'unknown';
+  if (typeof caches !== 'undefined' && caches.keys) {
+    caches.keys().then((names) => { appVersion = appVersionFrom(names); }).catch(() => {});
+  }
   const viewEl = root.querySelector('#view');
   const navEl = root.querySelector('.nav');
 
@@ -166,13 +229,22 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
     const refreshed = menu.fetchedAt
       ? `${whenText(menu.fetchedAt)} · ${menu.items.length} items`
       : 'never';
-    const rejected = store.rejectedCount();
-    const code = state.menuError ?? store.getSyncState().lastError;
+    const s = store.backlog();
+    const sync = store.getSyncState();
+    const oldest = s.oldestBill ? ` · oldest from ${whenText(`${s.oldestBill.date}T${s.oldestBill.time}:00`)}` : '';
+    const error = state.menuError ?? sync.lastError;
+    const detail = state.menuError ? null : sync.lastErrorDetail;
+    const when = !state.menuError && sync.lastErrorAt ? ` (${whenText(sync.lastErrorAt)})` : '';
     return [
+      `<p>Bills waiting to upload: ${s.bills}${escapeHtml(oldest)}</p>`,
+      `<p>Table updates waiting: ${s.tables}</p>`,
+      s.kitchen > 0 ? `<p>Kitchen tickets waiting: ${s.kitchen}</p>` : '',
+      s.rejectedBills > 0 ? `<p class="is-error">${s.rejectedBills} ${s.rejectedBills === 1 ? 'bill' : 'bills'} could not be uploaded. Tell the owner.</p>` : '',
+      s.rejectedOther > 0 ? `<p class="is-error">${s.rejectedOther} table or kitchen update${s.rejectedOther === 1 ? '' : 's'} could not be uploaded. No bill is missing because of this.</p>` : '',
+      `<p>Last successful upload: ${sync.lastSuccessAt ? escapeHtml(whenText(sync.lastSuccessAt)) : 'not yet on this phone'}</p>`,
+      error ? `<p class="is-error">Last problem${escapeHtml(when)}: ${escapeHtml(errorText(error, detail))}</p>` : '',
       `<p>Menu last refreshed: ${escapeHtml(refreshed)}</p>`,
-      `<p>${waitingText(store.queueLength())}</p>`,
-      rejected > 0 ? `<p class="is-error">${rejected} bills could not be uploaded</p>` : '',
-      code ? `<p class="is-error">${escapeHtml(errorText(code))}</p>` : '',
+      `<p>Café: ${escapeHtml(store.getSettings().outlet)} · App version ${escapeHtml(appVersion)}</p>`,
       state.settingsNote ? `<p class="is-note">${escapeHtml(state.settingsNote)}</p>` : '',
     ].join('');
   }
@@ -410,8 +482,23 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
   function holdDraft(table) {
     if (state.draft.lines.length === 0) return true;
     let orderId;
+    let hold = { id: state.openId, lines: state.draft.lines, table };
+    if (state.openId && !openOrder()) {
+      // Another phone paid or closed this table while it was on this screen.
+      const was = state.openedOrder ?? { lines: [], table: null, sent: {} };
+      if (JSON.stringify(was.lines) === JSON.stringify(state.draft.lines)) {
+        state.draft = emptyDraft(); // nothing was added here, so there is nothing to keep
+        state.openId = null;
+        return true;
+      }
+      if (!window.confirm(ASK_HOLD_GONE)) {
+        state.notice = ORDER_GONE;
+        return false;
+      }
+      hold = { lines: state.draft.lines, table: table || was.table, sent: was.sent ?? {} };
+    }
     try {
-      orderId = store.holdOrder({ id: state.openId, lines: state.draft.lines, table }, localTime(new Date()));
+      orderId = store.holdOrder(hold, localTime(new Date()));
     } catch {
       state.notice = STORAGE_FAILED;
       return false;
@@ -450,6 +537,7 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
       render();
       return;
     }
+    updateBacklog();
     viewEl.querySelector('#notice').innerHTML = noticeHtml();
     viewEl.querySelector('#open').innerHTML = openOrdersHtml();
     viewEl.querySelector('#tabs').innerHTML = tabsHtml();
@@ -477,7 +565,19 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
     const closedId = state.openId;
     if (current && current.table) bill.table = current.table;
     try {
-      store.recordBill(bill, state.openId);
+      try {
+        store.recordBill(bill, state.openId);
+      } catch (e) {
+        if (e.message !== 'order_gone') throw e;
+        if (!window.confirm(ASK_ORDER_GONE)) {
+          state.notice = ORDER_GONE;
+          render();
+          return;
+        }
+        const goneOrder = state.openedOrder ?? { id: state.openId, sent: {} };
+        if (goneOrder.table) bill.table = goneOrder.table;
+        store.recordBill(bill, state.openId, { goneOrder });
+      }
     } catch {
       state.notice = BILL_NOT_SAVED;
       renderBilling();
@@ -532,12 +632,19 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
   // Fetches the open tables from the sheet, so every phone shows the same tables and a
   // wiped phone gets them back. Only the menu and table screens are redrawn: an order
   // someone is working on is never swapped out from under them.
+  let openBusy = false;
   async function refreshOpen() {
-    if (!store.getSettings().scriptUrl) return;
+    if (!store.getSettings().scriptUrl || openBusy) return;
+    openBusy = true;
     try {
-      store.mergeSheetOpen(await api.getOpen());
+      const version = store.tableVersion();
+      const orders = await api.getOpen();
+      // A table changed on this phone while the sheet was being read: the answer is stale.
+      if (!store.mergeSheetOpen(orders, version)) return;
     } catch {
       return; // offline or not reachable: keep what this phone has
+    } finally {
+      openBusy = false;
     }
     if (state.view === 'billing' && !state.showOrder) renderBilling();
     else if (state.view === 'running' && !state.moving) render();
@@ -571,13 +678,13 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
     const date = localDate(new Date());
     const bills = store.todayBills(date);
     const sum = summarize(bills);
-    const waiting = store.queueLength();
+    const waiting = waitingLine(store.backlog());
     return `
       <div class="page">
         <div class="page-head"><h1>Today</h1>${GEAR}</div>
         ${todaySourceHtml(date)}
         ${state.todayNotice ? `<p class="notice" role="alert">${escapeHtml(state.todayNotice)}</p>` : ''}
-        ${waiting > 0 ? `<p class="waiting">${waitingText(waiting)}</p>` : ''}
+        ${waiting ? `<p class="waiting">${escapeHtml(waiting)}</p>` : ''}
         <div class="stats">
           <p class="stat stat-main"><span>Sales</span> <strong>${rupees(sum.total)}</strong></p>
           <p class="stat"><span>Cash</span> <strong>${rupees(sum.cash)}</strong></p>
@@ -656,6 +763,12 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
     } catch {
       // nothing to stop
     }
+  }
+
+  function releaseScreenOn() {
+    if (kitchenName() || !wakeLock) return;
+    wakeLock.release().catch(() => {});
+    wakeLock = null;
   }
 
   async function keepScreenOn() {
@@ -1060,6 +1173,24 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
       </div>`;
   }
 
+  // ---------- The upload strip ----------
+  // Outside the screen, so it never covers a button. Only its own element is redrawn while
+  // uploads go on, so a tap is never lost to a redraw.
+  let lastStrip = null;
+  function updateBacklog() {
+    const el = root.querySelector('#backlog');
+    if (!el) return;
+    const onBilling = state.view === 'billing' || state.view === 'done';
+    const notice = !onBilling || kitchenName() || recipeMode()
+      ? null
+      : backlogNotice(store.backlog(), new Date(), { uploading: sync.busy ? sync.busy() : false });
+    const html = notice ? `<p>${escapeHtml(notice.text)}</p>${notice.button ? '<button type="button" class="btn" data-action="upload-strip">Upload now</button>' : ''}` : '';
+    if (html === lastStrip) return;
+    lastStrip = html;
+    el.hidden = !notice;
+    el.innerHTML = html;
+  }
+
   // ---------- Drawing ----------
 
   const VIEWS = { kitchen: kitchenView, stock: stockView, recipes: recipesView, orders: ordersView, billing: billingView, running: runningView, done: doneView, today: todayView, settings: settingsView, connect: connectView };
@@ -1087,6 +1218,7 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
     navEl.innerHTML = nav.map(([view, label]) => `
       <button type="button" class="nav-btn${view === active ? ' is-active' : ''}"
         data-action="nav" data-view="${view}">${label}</button>`).join('');
+    updateBacklog();
   }
 
   // Called when something changed in the background (an upload finished, the menu
@@ -1233,6 +1365,7 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
       if (order) {
         state.draft = { lines: order.lines };
         state.openId = order.id;
+        state.openedOrder = order; // kept in case another phone closes it meanwhile
         state.showOrder = true;
       }
       state.notice = null;
@@ -1510,16 +1643,22 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
       if (state.view === 'stock') render();
     },
     'ticket-ready'(el) {
-      doneTickets.add(el.dataset.id);
-      state.tickets = state.tickets.filter((t) => t.id !== el.dataset.id);
-      if (fb) fb.markTicketReady(el.dataset.id).catch(() => {});
       try {
         store.markTicketReady(el.dataset.id);
       } catch {
-        // the ticket is hidden here anyway; the sheet catches up next time
+        // Not saved: the ticket stays on the screen so it is not lost.
+        window.alert(STORAGE_FAILED);
+        return;
       }
+      doneTickets.add(el.dataset.id);
+      state.tickets = state.tickets.filter((t) => t.id !== el.dataset.id);
+      if (fb) fb.markTicketReady(el.dataset.id).catch(() => {});
       render();
       sync.flush().catch(() => {});
+    },
+    'upload-strip'() {
+      state.settingsNote = null;
+      uploadNow();
     },
     async install() {
       const offer = state.installOffer;
@@ -1627,6 +1766,8 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
     refreshTickets,
     isKitchen: () => Boolean(kitchenName()),
     keepScreenOn,
+    releaseScreenOn,
+    updateBacklog,
     offerInstall(offer) {
       state.installOffer = offer;
       if (state.view === 'connect' || state.view === 'settings') render();

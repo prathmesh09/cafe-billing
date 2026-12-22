@@ -10,6 +10,8 @@ import { firebaseAvailable, getFirebaseClient } from './firebase.js';
 import { startOwner, OWNER, unsentCount } from './owner.js';
 
 const RETRY_MS = 60 * 1000;
+// A backlog this long keeps the screen awake, so the phone does not sleep mid-upload.
+const BIG_BACKLOG = 10;
 
 // Some browsers block storage outright (private windows). Hand the store something
 // that refuses every write, so the app says "not saved" instead of failing to open.
@@ -63,7 +65,9 @@ api = createApi({
 const uploadLock = navigator.locks
   ? (run) => navigator.locks.request('cafe-billing-upload', { ifAvailable: true }, (held) => (held ? run() : null))
   : undefined;
-const sync = createSync({ store, send: api.send, lock: uploadLock });
+// The upload strip is redrawn after every attempt, so the count goes down on screen.
+let ui = null;
+const sync = createSync({ store, send: api.send, lock: uploadLock, onProgress: () => ui && ui.updateBacklog() });
 
 try {
   store.prune(localDate(new Date()));
@@ -115,7 +119,7 @@ if (store.getSettings().kitchen === OWNER) {
 }
 
 function startStaffApp() {
-  const ui = startUi({ store, api, sync, root: document.getElementById('app'), arrival, fb });
+  ui = startUi({ store, api, sync, root: document.getElementById('app'), arrival, fb });
 
   // If the app is already open in this tab when a setup code is scanned, the browser only
   // changes the part after the #. Reload so the code is read like a fresh visit.
@@ -130,7 +134,11 @@ function startStaffApp() {
   });
 
   function upload() {
-    sync.flush().catch(() => {}).then(() => ui.refresh()).then(() => ui.refreshOpen());
+    if (store.queueLength() >= BIG_BACKLOG) ui.keepScreenOn();
+    sync.flush().catch(() => {})
+      .then(() => ui.refresh())
+      .then(() => ui.refreshOpen())
+      .then(() => { if (store.queueLength() === 0) ui.releaseScreenOn(); });
   }
 
   if (store.getSettings().scriptUrl && arrival !== 'connected') ui.refreshMenu();
@@ -142,9 +150,13 @@ function startStaffApp() {
   }, RETRY_MS);
 
   // Other phones may open or pay tables; look every 30 seconds while the app is on screen.
+  // This goes on even while bills wait: a stuck upload must not freeze the tables.
   setInterval(() => {
-    if (!ui.isKitchen() && document.visibilityState === 'visible' && store.queueLength() === 0) ui.refreshOpen();
+    if (!ui.isKitchen() && document.visibilityState === 'visible') ui.refreshOpen();
   }, 30 * 1000);
+
+  // Keeps the upload strip's "since 21:05" and minutes up to date.
+  setInterval(() => ui.updateBacklog(), 15 * 1000);
 
   // A kitchen screen looks for new tickets every 8 seconds.
   setInterval(() => {

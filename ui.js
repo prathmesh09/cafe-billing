@@ -27,7 +27,7 @@ const STRIP_AFTER_MS = 10 * 60 * 1000;
 const NO_MENU = 'No menu yet. Connect to the internet, open Settings and press Refresh menu.';
 
 // Settings is not in the bar: staff rarely need it. It sits behind the gear on the Running and Today screens.
-const NAV = [['billing', 'Billing'], ['running', 'Running'], ['today', 'Today'], ['stock', 'Stock']];
+const NAV = [['billing', 'Billing'], ['running', 'Running'], ['making', 'Kitchen'], ['today', 'Today'], ['stock', 'Stock']];
 
 const GEAR = '<button type="button" class="gear" data-action="nav" data-view="settings" aria-label="Settings">⚙</button>';
 
@@ -117,6 +117,8 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
     ticketsLoaded: false,
     kitchenStarted: false,
     kitchenError: null,
+    board: null,        // counter's Kitchen screen: every kitchen's waiting orders, once loaded
+    boardError: null,
     todayError: null,   // why today's sales could not be read from the sheet   // the bill expanded on Today
     todayNotice: null,  // red line at the top of Today
     settingsNote: null, // a short line under the Settings buttons, e.g. "Saved"
@@ -868,6 +870,65 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
       </div>`;
   }
 
+  // ---------- Kitchen orders on the counter phone ----------
+
+  // The same list as the kitchen TV. Done takes an order off the TV and the kitchen phones.
+  // It waits a few seconds first, so a wrong tap can be undone before the kitchen loses sight
+  // of an order it has not made.
+  const UNDO_MS = 4000;
+  const clearing = new Map(); // ticket id -> timer, while Undo is still possible
+  let boardBusy = false;
+
+  async function refreshBoard() {
+    if (boardBusy || !store.getSettings().scriptUrl) return;
+    boardBusy = true;
+    try {
+      state.board = await api.getBoard();
+      state.boardError = null;
+    } catch (e) {
+      state.boardError = e.message;
+    } finally {
+      boardBusy = false;
+    }
+    if (state.view === 'making') render();
+  }
+
+  function finishTicket(id) {
+    clearing.delete(id);
+    try {
+      store.markTicketReady(id);
+      doneTickets.add(id);
+      if (fb) fb.markTicketReady(id).catch(() => {});
+      sync.flush().catch(() => {});
+    } catch {
+      window.alert(STORAGE_FAILED); // not saved: the order stays on the list
+    }
+    if (state.view === 'making') render();
+  }
+
+  function makingView() {
+    const list = (state.board ?? []).filter((t) => !doneTickets.has(t.id));
+    const waiting = list.filter((t) => !clearing.has(t.id)).length;
+    const cards = list.map((t) => (clearing.has(t.id) ? `
+      <div class="ticket is-clearing">
+        <div class="ticket-head"><strong>${escapeHtml(t.label)} done</strong><span>${escapeHtml(t.kitchen)}</span></div>
+        <button type="button" class="btn" data-action="undo-order" data-id="${escapeHtml(t.id)}">Undo</button>
+      </div>` : `
+      <div class="ticket">
+        <div class="ticket-head"><strong>${escapeHtml(t.label)}</strong><span>${escapeHtml(t.kitchen)} · ${t.mins} min</span></div>
+        ${t.items.map((i) => `<p class="ticket-line"><b>${i.qty} ×</b> ${escapeHtml(i.item)}</p>`).join('')}
+        <button type="button" class="btn btn-primary" data-action="order-done" data-id="${escapeHtml(t.id)}">Done ✓</button>
+      </div>`)).join('');
+    const empty = state.board || state.boardError ? 'No orders waiting.' : 'Loading orders…';
+    return `
+      <div class="page">
+        <div class="page-head"><h1>Kitchen <small>${waiting} waiting</small></h1>${GEAR}</div>
+        <p class="hint">Done clears the order from the TV. Orders also clear by themselves after 25 minutes.</p>
+        ${state.boardError ? `<p class="waiting">This list may be old. ${escapeHtml(errorText(state.boardError))}</p>` : ''}
+        ${cards || `<p class="empty">${empty}</p>`}
+      </div>`;
+  }
+
   // ---------- Stock (kitchen phones) ----------
   //
   // Count: what is on the shelf now. Delivery: what just came in. Only items with a
@@ -1193,7 +1254,7 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
 
   // ---------- Drawing ----------
 
-  const VIEWS = { kitchen: kitchenView, stock: stockView, recipes: recipesView, orders: ordersView, billing: billingView, running: runningView, done: doneView, today: todayView, settings: settingsView, connect: connectView };
+  const VIEWS = { kitchen: kitchenView, stock: stockView, recipes: recipesView, orders: ordersView, billing: billingView, running: runningView, making: makingView, done: doneView, today: todayView, settings: settingsView, connect: connectView };
 
   let drawnView = null;
 
@@ -1214,7 +1275,7 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
     const active = state.view === 'done' ? 'billing' : state.view;
     navEl.hidden = state.view === 'kitchen' || state.view === 'recipes' || ((state.view === 'stock' || state.view === 'orders') && Boolean(kitchenName()));
     // A café without a kitchen phone (Sundae) keeps no stock counts yet.
-    const nav = store.getSettings().tickets ? NAV : NAV.filter(([view]) => view !== 'stock');
+    const nav = store.getSettings().tickets ? NAV : NAV.filter(([view]) => view !== 'stock' && view !== 'making');
     navEl.innerHTML = nav.map(([view, label]) => `
       <button type="button" class="nav-btn${view === active ? ' is-active' : ''}"
         data-action="nav" data-view="${view}">${label}</button>`).join('');
@@ -1246,6 +1307,7 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
       state.picking = false;
       state.moving = null;
       if (state.view === 'today') refreshToday();
+      if (state.view === 'making') refreshBoard();
       if (state.view === 'stock') {
         state.stockError = null;
         state.stockNote = null;
@@ -1642,6 +1704,16 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
       state.stockSaving = false;
       if (state.view === 'stock') render();
     },
+    'order-done'(el) {
+      const { id } = el.dataset;
+      if (!clearing.has(id)) clearing.set(id, setTimeout(() => finishTicket(id), UNDO_MS));
+      render();
+    },
+    'undo-order'(el) {
+      clearTimeout(clearing.get(el.dataset.id));
+      clearing.delete(el.dataset.id);
+      render();
+    },
     'ticket-ready'(el) {
       try {
         store.markTicketReady(el.dataset.id);
@@ -1764,6 +1836,7 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
     refreshToday,
     refreshOpen,
     refreshTickets,
+    refreshBoard: () => { if (state.view === 'making') refreshBoard(); },
     isKitchen: () => Boolean(kitchenName()),
     keepScreenOn,
     releaseScreenOn,

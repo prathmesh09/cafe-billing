@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Kitchen orders</title>
+  <!-- Made for a slow TV: no libraries, no pictures, no animation, one small script.
+       Sizes are in vw/vh, so any TV shows the same layout. -->
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; overflow: hidden; background: #111; color: #111; font-family: Roboto, Arial, sans-serif; }
+    #kitchens { position: absolute; top: 0; left: 0; right: 0; bottom: 5vh; }
+    .kitchen { position: absolute; top: 0; bottom: 0; border-left: .5vw solid #111; }
+    .kitchen:first-child { border-left: 0; }
+    .kitchen h1 { height: 10vh; line-height: 10vh; padding: 0 1.5vw; font-size: 6vh; color: #fff; white-space: nowrap; overflow: hidden; }
+    .kitchen h1 span { float: right; }
+    .k0 h1 { background: #0b6b3a; }
+    .k1 h1 { background: #c2410c; }
+    .k2 h1 { background: #1d4ed8; }
+    .lane { position: absolute; top: 11vh; bottom: 0; overflow: hidden; padding: 0 .5vw; }
+    .card { background: #fff; border-left: 1vw solid #8a8a8a; margin-bottom: 1.2vh; padding: .8vh .8vw 1vh; }
+    .card .top { font-weight: bold; border-bottom: .3vh solid #ddd; padding-bottom: .4vh; margin-bottom: .4vh; overflow: hidden; }
+    .card .mins { float: right; padding: 0 .6vw; margin-left: .6vw; }
+    .card p { position: relative; padding-left: 1.4em; line-height: 1.15; word-wrap: break-word; }
+    .card b { position: absolute; left: 0; }
+    .big .top { font-size: 6vh; } .big p { font-size: 5.6vh; }
+    .small .top { font-size: 4.2vh; } .small p { font-size: 4vh; }
+    .tiny .top { font-size: 3.5vh; } .tiny p { font-size: 3.4vh; } .tiny .card { margin-bottom: .8vh; padding: .4vh .6vw .6vh; }
+    .is-new { border-left-color: #2563eb; background: #dbeafe; }
+    .is-slow { border-left-color: #f59e0b; } .is-slow .mins { background: #f59e0b; }
+    .is-late { border-left-color: #dc2626; } .is-late .mins { background: #dc2626; color: #fff; }
+    .none { color: #bbb; font-size: 5vh; padding: 4vh 1vw; }
+    #bar { position: absolute; left: 0; right: 0; bottom: 0; height: 5vh; line-height: 5vh; font-size: 3vh; padding: 0 1.5vw; background: #111; color: #ccc; white-space: nowrap; overflow: hidden; }
+    #bar.bad { background: #dc2626; color: #fff; font-weight: bold; }
+    #clock { float: right; }
+    #message { position: absolute; top: 30vh; left: 10vw; right: 10vw; color: #fff; font-size: 5vh; text-align: center; }
+  </style>
+</head>
+<body>
+  <div id="kitchens"></div>
+  <div id="message"></div>
+  <div id="bar"><span id="clock"></span><span id="status"></span></div>
+  <script src="tv.js"></script>
+</body>
+</html>

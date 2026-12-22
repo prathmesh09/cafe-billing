@@ -7,7 +7,7 @@
 // another address and are not GETs.
 
 // Set by `npm run stamp`. Do not edit by hand; tests/sw.test.js checks it.
-const VERSION = '0d955abdfe42';
+const VERSION = 'ebd6e2af749b';
 const PREFIX = 'cafe-billing-';
 const CACHE = PREFIX + VERSION;
 
@@ -35,6 +35,8 @@ const SHELL = [
   'styles.css',
   'sync.js',
   'tickets.js',
+  'tv.html',
+  'tv.js',
   'ui.js',
 ];
 

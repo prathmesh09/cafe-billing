@@ -38,7 +38,7 @@ function usableOutlet(o) {
 // The script waits up to 20 seconds for the sheet's lock before it runs a write, then takes
 // a few seconds more. A phone that gives up sooner would send the message again while the
 // script still runs the first copy. A read can simply be asked again, so reads stay short.
-const READS = new Set(['getMenu', 'getToday', 'getOpen', 'getTickets', 'getDashboard', 'firebaseToken']);
+const READS = new Set(['getMenu', 'getToday', 'getOpen', 'getTickets', 'getBoard', 'getDashboard', 'firebaseToken']);
 const READ_TIMEOUT_MS = 15000;
 const WRITE_TIMEOUT_MS = 35000;
 export const timeoutFor = (action) => (READS.has(action) ? READ_TIMEOUT_MS : WRITE_TIMEOUT_MS);
@@ -134,6 +134,14 @@ export function createApi({ fetch, getSettings, timeoutMs = null, isOnline = () 
     return reply.tickets;
   }
 
+  // Every kitchen's waiting orders: the same list the TV shows.
+  async function getBoard() {
+    const reply = await send({ action: 'getBoard' });
+    if (!reply.ok) throw new Error(reply.error || 'bad_response');
+    if (!Array.isArray(reply.tickets)) throw new Error('bad_response');
+    return reply.tickets;
+  }
+
   // A sign-in pass for the live-orders database, for this phone and its kitchen.
   async function getFirebasePass(kitchen, device) {
     const reply = await send({ action: 'firebaseToken', kitchen, device });
@@ -150,5 +158,5 @@ export function createApi({ fetch, getSettings, timeoutMs = null, isOnline = () 
     return reply.dashboard;
   }
 
-  return { send, getMenu, getToday, getOpen, getTickets, getFirebasePass, getDashboard };
+  return { send, getMenu, getToday, getOpen, getTickets, getBoard, getFirebasePass, getDashboard };
 }

@@ -158,9 +158,11 @@ function startStaffApp() {
   // Keeps the upload strip's "since 21:05" and minutes up to date.
   setInterval(() => ui.updateBacklog(), 15 * 1000);
 
-  // A kitchen screen looks for new tickets every 8 seconds.
+  // A kitchen screen looks for new tickets every 8 seconds; so does the counter's Kitchen
+  // screen, but only while it is open.
   setInterval(() => {
     if (ui.isKitchen() && document.visibilityState === 'visible') ui.refreshTickets();
+    else if (document.visibilityState === 'visible') ui.refreshBoard();
   }, 8 * 1000);
 
   document.addEventListener('visibilitychange', () => {

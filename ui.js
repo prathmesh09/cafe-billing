@@ -1,9 +1,10 @@
 // Draws the screens and handles taps. All the rules live in bill.js, menu.js, store.js
 // and sync.js; this file only shows what they say and passes taps on to them.
 
-import { emptyDraft, lineKey, addItem, changeQty, draftTotal, localDate, randomSuffix,
+import { emptyDraft, lineKey, lineLabel, setSide, addItem, changeQty, draftTotal, localDate, randomSuffix,
          localTime, finalizeBill, summarize } from './bill.js';
 import { kitchens, groupByCategory, searchItems } from './menu.js';
+import { sidesFor, offersFor } from './addons.js';
 import { pushAvailable, alertsOn, startPush, askForAlerts, onAlert } from './push.js';
 import { ringTones, ringVibration } from './ring.js';
 import { stockEntry, loadStockDraft, saveStockDraft, parseQty, closeMatch, measured, valueFor, lastText, countProgress, freshStockDrafts } from './stock.js';
@@ -107,6 +108,7 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
     query: '',          // text in the search box
     draft: emptyDraft(),
     openId: null,       // the open (pay later) order now on screen, if any
+    addon: null,        // { item, side, offers }: what is offered with the dish just tapped
     lastBill: null,     // the bill shown on the Done screen
     notice: null,       // red line at the top of Billing
     openBillId: null,
@@ -304,6 +306,40 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
 
   // ---------- Billing ----------
 
+  // Offered under the menu after a dish is tapped: which side it comes with, extra bread and
+  // coffee. The dish is already in the order, so ignoring all of this never loses a sale.
+  function addonsHtml() {
+    const a = state.addon;
+    if (!a) return '';
+    const chip = (item) => {
+      const qty = state.draft.lines.filter((l) => lineKey(l) === lineKey(item)).reduce((n, l) => n + l.qty, 0);
+      return `<button type="button" class="chip${qty ? ' is-active' : ''}" data-action="add-extra" data-key="${escapeHtml(lineKey(item))}">
+        ${escapeHtml(item.item)}${qty ? ` × ${qty}` : ''}<small>+ ${rupees(item.price)}</small></button>`;
+    };
+    const { sides, extras, drinks } = a.offers;
+    return `
+      <div class="addons">
+        <div class="addons-head"><strong>${sides.length ? `${escapeHtml(a.item.item)} comes with:` : 'Add a coffee?'}</strong>
+          <button type="button" class="addons-close" data-action="close-addons" aria-label="Close">✕</button></div>
+        ${sides.length ? `<div class="sides">${sides.map((side) => `
+          <button type="button" class="side${side === a.side ? ' is-active' : ''}" data-action="pick-side" data-side="${escapeHtml(side)}">${escapeHtml(side)}</button>`).join('')}</div>` : ''}
+        ${extras.length ? `<p>Any extra?</p><div class="extras is-three">${extras.map(chip).join('')}</div>` : ''}
+        ${drinks.length ? `<div class="extras">${drinks.map(chip).join('')}</div>` : ''}
+      </div>`;
+  }
+
+  // On the order screen a side can still be picked or changed, but only for dishes the
+  // kitchen has not been told about: changing one it has would cook the dish twice.
+  function lineSidesHtml(line) {
+    const unsent = line.qty - (openOrder()?.sent?.[lineKey(line)] ?? 0);
+    const sides = sidesFor(line);
+    if (!sides.length || unsent <= 0) return '';
+    return `
+      <div class="line-sides">${line.side ? '' : '<strong>Pick a side</strong>'}<div class="sides">${sides.map((side) => `
+        <button type="button" class="side${side === line.side ? ' is-active' : ''}" data-action="line-side"
+          data-key="${escapeHtml(lineKey(line))}" data-side="${escapeHtml(side)}">${escapeHtml(side)}</button>`).join('')}</div></div>`;
+  }
+
   function itemButton(item, qtyByKey, showKitchen) {
     const key = lineKey(item);
     const qty = qtyByKey.get(key);
@@ -332,7 +368,11 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
   function itemsHtml() {
     const items = store.getMenu().items;
     if (items.length === 0) return `<p class="empty">${NO_MENU}</p>`;
-    const qtyByKey = new Map(state.draft.lines.map((l) => [lineKey(l), l.qty]));
+    const qtyByKey = new Map();
+    state.draft.lines.forEach((l) => {
+      const key = lineKey({ kitchen: l.kitchen, item: l.item }); // whatever its side
+      qtyByKey.set(key, (qtyByKey.get(key) ?? 0) + l.qty);
+    });
 
     if (state.query.trim()) {
       const found = searchItems(items, state.query);
@@ -367,14 +407,14 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
       const key = escapeHtml(lineKey(l));
       return `
         <div class="line" data-key="${key}">
-          <span class="line-name">${escapeHtml(l.item)}</span>
+          <span class="line-name">${escapeHtml(lineLabel(l))}</span>
           <span class="stepper">
-            <button type="button" class="step" data-action="qty" data-key="${key}" data-delta="-1" aria-label="One less ${escapeHtml(l.item)}">−</button>
+            <button type="button" class="step" data-action="qty" data-key="${key}" data-delta="-1" aria-label="One less ${escapeHtml(lineLabel(l))}">−</button>
             <span class="qty">${l.qty}</span>
-            <button type="button" class="step" data-action="qty" data-key="${key}" data-delta="1" aria-label="One more ${escapeHtml(l.item)}">+</button>
+            <button type="button" class="step" data-action="qty" data-key="${key}" data-delta="1" aria-label="One more ${escapeHtml(lineLabel(l))}">+</button>
           </span>
           <span class="line-amount">${rupees(l.qty * l.price)}</span>
-        </div>`;
+        </div>${lineSidesHtml(l)}`;
     }).join('');
     const empty = state.draft.lines.length === 0;
     return `
@@ -442,7 +482,7 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
     const lines = o.lines.map((l) => {
       const toKitchen = store.getSettings().tickets && l.kitchen && l.kitchen !== 'Counter';
       const flag = toKitchen ? ((sent[lineKey(l)] ?? 0) >= l.qty ? '<small class="ok">sent</small>' : '<small class="late">not sent</small>') : '';
-      return `<p class="bill-line"><span>${l.qty} × ${escapeHtml(l.item)} ${flag}</span><span>${rupees(l.qty * l.price)}</span></p>`;
+      return `<p class="bill-line"><span>${l.qty} × ${escapeHtml(lineLabel(l))} ${flag}</span><span>${rupees(l.qty * l.price)}</span></p>`;
     }).join('');
     const id = escapeHtml(o.id);
     return `
@@ -528,6 +568,7 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
             autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Search items">
         </div>
         <div id="items" class="items">${itemsHtml()}</div>
+        <div id="addons">${addonsHtml()}</div>
         <div id="orderbar">${orderBarHtml()}</div>
       </div>`;
   }
@@ -544,6 +585,7 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
     viewEl.querySelector('#open').innerHTML = openOrdersHtml();
     viewEl.querySelector('#tabs').innerHTML = tabsHtml();
     viewEl.querySelector('#items').innerHTML = itemsHtml();
+    viewEl.querySelector('#addons').innerHTML = addonsHtml();
     viewEl.querySelector('#orderbar').innerHTML = orderBarHtml();
   }
 
@@ -620,7 +662,7 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
     const body = !open ? '' : `
       <div class="bill-body">
         ${bill.lines.map((l) => `
-          <p class="bill-line"><span>${l.qty} × ${escapeHtml(l.item)}</span><span>${rupees(l.amount)}</span></p>`).join('')}
+          <p class="bill-line"><span>${l.qty} × ${escapeHtml(lineLabel(l))}</span><span>${rupees(l.amount)}</span></p>`).join('')}
         ${cancelled ? '' : `<button type="button" class="btn btn-danger" data-action="cancel-bill" data-id="${id}">Cancel bill</button>`}
       </div>`;
     return `
@@ -1303,6 +1345,7 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
 
   const actions = {
     nav(el) {
+      state.addon = null;
       state.view = el.dataset.view;
       state.picking = false;
       state.moving = null;
@@ -1326,8 +1369,32 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
     add(el) {
       const item = store.getMenu().items.find((i) => lineKey(i) === el.dataset.key);
       if (!item) return;
+      const offers = offersFor(item, store.getMenu().items, state.draft.lines);
       state.draft = addItem(state.draft, item);
+      state.addon = offers ? { item, side: null, offers } : null;
       state.notice = null;
+      renderBilling();
+    },
+    'pick-side'(el) {
+      const a = state.addon;
+      if (!a) return;
+      state.draft = setSide(state.draft, lineKey({ ...a.item, side: a.side }), el.dataset.side);
+      a.side = el.dataset.side;
+      renderBilling();
+    },
+    'line-side'(el) {
+      state.draft = setSide(state.draft, el.dataset.key, el.dataset.side);
+      renderBilling();
+    },
+    // Unlike a tap on the menu, this keeps the offers of the dish it goes with on screen.
+    'add-extra'(el) {
+      const item = store.getMenu().items.find((i) => lineKey(i) === el.dataset.key);
+      if (!item) return;
+      state.draft = addItem(state.draft, item);
+      renderBilling();
+    },
+    'close-addons'() {
+      state.addon = null;
       renderBilling();
     },
     qty(el) {
@@ -1344,6 +1411,7 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
       renderBilling();
     },
     'show-order'() {
+      state.addon = null;
       state.showOrder = true;
       render();
     },
@@ -1419,6 +1487,7 @@ export function startUi({ store, api, sync, root, arrival = 'none', fb = null })
     },
     'open-order'(el) {
       if (el.dataset.id === state.openId) return;
+      state.addon = null;
       if (!holdDraft()) {
         renderBilling();
         return;

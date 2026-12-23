@@ -7,13 +7,14 @@
 // another address and are not GETs.
 
 // Set by `npm run stamp`. Do not edit by hand; tests/sw.test.js checks it.
-const VERSION = 'ebd6e2af749b';
+const VERSION = '877f4ee25488';
 const PREFIX = 'cafe-billing-';
 const CACHE = PREFIX + VERSION;
 
 // Every file in app/ except this one and icon.svg. tests/sw.test.js fails if one is missing.
 const SHELL = [
   './',
+  'addons.js',
   'api.js',
   'bill.js',
   'dashboard.js',

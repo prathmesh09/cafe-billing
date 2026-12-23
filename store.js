@@ -7,6 +7,7 @@
 // How many times the sheet refused each queued message is kept under its own key
 // (cb.uploads), so queue entries stay exactly as the sheet has always received them.
 
+import { lineKey } from './bill.js';
 import { newTickets } from './tickets.js';
 
 const KEYS = { settings: 'cb.settings', menu: 'cb.menu', sync: 'cb.sync', data: 'cb.data', sheetToday: 'cb.sheetToday', dashboard: 'cb.dashboard', uploads: 'cb.uploads' };
@@ -243,7 +244,7 @@ export function createStore(storage) {
       const atTable = table ? data.open.find((o) => o.table === table) : null;
       if (atTable) {
         lines.forEach((line) => {
-          const same = atTable.lines.find((l) => l.item === line.item && l.kitchen === line.kitchen);
+          const same = atTable.lines.find((l) => lineKey(l) === lineKey(line));
           if (same) same.qty += line.qty;
           else atTable.lines.push({ ...line });
         });
@@ -281,7 +282,7 @@ export function createStore(storage) {
       let kept = order;
       if (target) {
         order.lines.forEach((line) => {
-          const same = target.lines.find((l) => l.item === line.item && l.kitchen === line.kitchen);
+          const same = target.lines.find((l) => lineKey(l) === lineKey(line));
           if (same) same.qty += line.qty;
           else target.lines.push({ ...line });
         });

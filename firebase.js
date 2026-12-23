@@ -4,6 +4,7 @@
 // real time (<500ms) with multi-tab offline support. When empty, the app uses
 // the Google Sheet Apps Script backend.
 
+import { lineLabel } from './bill.js';
 import { FIREBASE_CONFIG } from './firebase-config.js';
 
 export const firebaseAvailable = (cfg = FIREBASE_CONFIG) => Boolean(cfg && typeof cfg.projectId === 'string' && cfg.projectId.trim() !== '');
@@ -130,7 +131,8 @@ export function createFirebaseClient({ config = FIREBASE_CONFIG, outlet = 'bhuku
         id: order.id,
         label: order.label || '',
         table: order.table || null,
-        lines: order.lines || [],
+        // The database rules refuse fields they do not know, so the side goes in the name.
+        lines: (order.lines || []).map(({ side, ...line }) => (side ? { ...line, item: lineLabel({ item: line.item, side }) } : line)),
         sent: order.sent || {},
         status: 'open',
         updatedAt: new Date().toISOString(),

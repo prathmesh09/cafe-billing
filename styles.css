@@ -407,6 +407,22 @@ h2 { font-size: 13px; letter-spacing: 0.06em; text-transform: uppercase; color: 
 .table.is-busy small { color: #6b4e00; font-weight: 700; }
 .picker .hint { margin-top: 16px; }
 
+/* ---------- Sides and extras offered with a dish ---------- */
+
+.addons { border-top: 2px solid #b7791f; background: #fffaf0; padding: 8px 12px 10px; }
+.addons-head { display: flex; align-items: center; justify-content: space-between; }
+.addons-close { width: var(--tap); height: 40px; margin-right: -8px; border: 0; background: none; font-size: 18px; color: var(--muted); }
+.addons p { margin: 6px 0 4px; font-size: 13px; color: var(--muted); }
+.extras { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+.extras.is-three { grid-template-columns: repeat(3, 1fr); }
+.extras + .extras { margin-top: 8px; }
+.extras .chip { min-width: 0; padding: 4px 8px; font-size: 14px; line-height: 1.2; }
+.sides { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.side { min-height: var(--tap); padding: 4px; border: 2px solid var(--accent); border-radius: 10px; background: var(--card); color: var(--accent); font-weight: 700; }
+.side.is-active { background: var(--accent); color: #fff; }
+.line-sides { padding: 0 12px 12px; border-bottom: 1px solid var(--line); }
+.line-sides strong { display: block; margin-bottom: 6px; font-size: 13px; color: #b7791f; }
+
 /* ---------- Kitchen screen ---------- */
 
 .kitchen h1 small { font-size: 16px; color: var(--muted); font-weight: 600; }

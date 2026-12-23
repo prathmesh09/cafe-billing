@@ -4,7 +4,7 @@
 // order, so when a table orders more, only the extra items are sent. Items from a
 // kitchen in NO_KITCHEN (cigarettes, water, cold drinks) go to nobody.
 
-import { lineKey } from './bill.js';
+import { lineKey, lineLabel } from './bill.js';
 
 const NO_KITCHEN = ['Counter'];
 
@@ -19,7 +19,7 @@ export function newTickets(lines, sent, { label, time, idPrefix }) {
     nextSent[key] = Math.max(already, line.qty);
     if (extra <= 0) continue;
     if (!byKitchen.has(line.kitchen)) byKitchen.set(line.kitchen, []);
-    byKitchen.get(line.kitchen).push({ item: line.item, qty: extra });
+    byKitchen.get(line.kitchen).push({ item: lineLabel(line), qty: extra });
   }
   const tickets = [...byKitchen].map(([kitchen, items]) => ({ id: `${idPrefix}-${kitchen}`, kitchen, label, time, items }));
   return { tickets, sent: nextSent };

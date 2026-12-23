@@ -9,9 +9,13 @@ export function emptyDraft() {
   return { lines: [] };
 }
 
-export function lineKey({ kitchen, item }) {
-  return `${kitchen}|${item}`;
+// A dish served with a chosen side (see addons.js) is its own line, apart from the same dish
+// with another side. The item name itself never changes: sales, recipes and stock go by it.
+export function lineKey({ kitchen, item, side }) {
+  return side ? `${kitchen}|${item}|${side}` : `${kitchen}|${item}`;
 }
+
+export const lineLabel = ({ item, side }) => (side ? `${item} (${side})` : item);
 
 export function addItem(draft, menuItem) {
   const key = lineKey(menuItem);
@@ -24,6 +28,16 @@ export function changeQty(draft, key, delta) {
   const lines = draft.lines
     .map((l) => (lineKey(l) === key ? { ...l, qty: l.qty + delta } : l))
     .filter((l) => l.qty > 0);
+  return { lines };
+}
+
+// Gives one of a line's dishes another side.
+export function setSide(draft, key, side) {
+  const from = draft.lines.find((l) => lineKey(l) === key);
+  if (!from || from.side === side) return draft;
+  const to = { ...from, side, qty: 1 };
+  if (draft.lines.some((l) => lineKey(l) === lineKey(to))) return changeQty(changeQty(draft, lineKey(to), 1), key, -1);
+  const lines = draft.lines.flatMap((l) => (l !== from ? [l] : l.qty > 1 ? [{ ...l, qty: l.qty - 1 }, to] : [to]));
   return { lines };
 }
 
@@ -64,8 +78,8 @@ export function finalizeBill(draft, { outlet, payment, now, billNo, suffix }) {
     total: draftTotal(draft),
     payment,
     status: 'Paid',
-    lines: draft.lines.map(({ item, kitchen, category, qty, price }) => (
-      { item, kitchen, category, qty, price, amount: qty * price })),
+    lines: draft.lines.map(({ item, side, kitchen, category, qty, price }) => (
+      { item, ...(side ? { side } : {}), kitchen, category, qty, price, amount: qty * price })),
   };
 }
 
